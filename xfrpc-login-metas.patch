@@ -1,0 +1,109 @@
+diff --git a/config.c b/config.c
+index cb65219..7f8d7eb 100644
+--- a/config.c
++++ b/config.c
+@@ -84,6 +84,7 @@ void free_common_config(void)
+ 	SAFE_FREE(c_conf->tls_trusted_ca_file);
+ 	SAFE_FREE(c_conf->tls_server_name);
+ 	SAFE_FREE(c_conf->user);
++	SAFE_FREE(c_conf->metas);
+ 	SAFE_FREE(c_conf->start_proxies);
+ 	SAFE_FREE(c_conf->nat_hole_stun_server);
+ 	SAFE_FREE(c_conf->connect_server_local_ip);
+@@ -895,6 +896,11 @@ static int common_handler(void *user, const char *section, const char *name, con
+ 		config->auth_token = strdup(value);
+ 		assert(config->auth_token);
+ 	}
++	else if (MATCH("common", "metas")) {
++		SAFE_FREE(config->metas);
++		config->metas = strdup(value);
++		assert(config->metas);
++	}
+ 	else if (MATCH("common", "tcp_mux")) {
+ 		config->tcp_mux = is_true(value);
+ 	}
+@@ -1012,6 +1018,7 @@ static void init_common_conf(struct common_conf *config) {
+ 	config->tls_server_name = NULL;
+ 	config->login_fail_exit = 0; /* INI default: stay alive on login failure; TOML sets 1 */
+ 	config->start_proxies = NULL;
++	config->metas = NULL;
+ 	config->nat_hole_stun_server = strdup("stun.easyvoip.com:3478");
+ 	config->pool_count = 1;
+ 	config->dial_server_timeout = 10;
+@@ -1182,6 +1189,15 @@ static void load_toml_common(struct toml_doc *doc)
+ 		SAFE_FREE(c_conf->user);
+ 		c_conf->user = strdup(v);
+ 	}
++	/* Client-level metadatas: [metadatas] token = "..." -> Login.metas */
++	{
++		const char *meta_pairs = xfrpc_toml_get_table_pairs(root, "metadatas");
++		if (meta_pairs) {
++			SAFE_FREE(c_conf->metas);
++			c_conf->metas = strdup(meta_pairs);
++			assert(c_conf->metas);
++		}
++	}
+ 	if ((v = toml_get(root, "loginFailExit")))
+ 		c_conf->login_fail_exit = is_true(v);
+ 	if ((v = toml_get(root, "start"))) {
+diff --git a/config.h b/config.h
+index d469403..9e94d34 100644
+--- a/config.h
++++ b/config.h
+@@ -69,6 +69,7 @@ struct common_conf {
+ 
+ 	/* Identity settings */
+ 	char    *user;                /* client user name (for visitor auth) */
++	char    *metas;               /* client-level metadatas "k=v,k=v" (sent in Login.metas) */
+ 
+ 	/* Lifecycle & selection */
+ 	int     login_fail_exit;      /* default 1 (exit on login failure) */
+diff --git a/login.c b/login.c
+index 6126c39..106c6f2 100644
+--- a/login.c
++++ b/login.c
+@@ -106,6 +106,13 @@ void init_login()
+ 		c_login->user = strdup(c_conf->user);
+ 	}
+ 	c_login->metas = NULL;
++	if (c_conf->metas && *c_conf->metas) {
++		c_login->metas = strdup(c_conf->metas);
++		if (!c_login->metas) {
++			debug(LOG_ERR, "Failed to allocate memory for login metas");
++			exit(1);
++		}
++	}
+ 	c_login->pool_count = (c_conf && c_conf->pool_count > 0) ? c_conf->pool_count : 1;
+ 	c_login->privilege_key = NULL;
+ 	c_login->logged = 0;
+diff --git a/msg.c b/msg.c
+index 3ee05c5..7438961 100644
+--- a/msg.c
++++ b/msg.c
+@@ -320,6 +320,26 @@ size_t login_request_marshal(char **msg)
+ 		JSON_MARSHAL_TYPE(j_login_req, "run_id", string, lg->run_id);
+ 	}
+ 
++	// Client-level metadatas (comma-separated k=v pairs) -> "metas" JSON object
++	if (lg->metas && *lg->metas) {
++		struct json_object *j_metas = json_object_new_object();
++		if (j_metas) {
++			char *copy = strdup(lg->metas);
++			if (copy) {
++				char *sp = NULL;
++				for (char *p = strtok_r(copy, ",", &sp); p; p = strtok_r(NULL, ",", &sp)) {
++					char *eq = strchr(p, '=');
++					if (eq) {
++						*eq = '\0';
++						json_object_object_add(j_metas, p, json_object_new_string(eq + 1));
++					}
++				}
++				free(copy);
++			}
++			json_object_object_add(j_login_req, "metas", j_metas);
++		}
++	}
++
+ 	// Convert to string
+ 	size_t nret = 0;
+ 	const char *json_str = json_object_to_json_string(j_login_req);
